@@ -51,10 +51,11 @@ STATUS_LABELS = {
     "client": "✅ Клиент",
     "refused": "❌ Отказ",
     "skipped": "⏭ Пропущен",
+    "not_target": "🚫 Нецелевая",
 }
 STATUS_EMOJI = {
     "not_called": "⚪", "called": "📞", "kp_sent": "📨",
-    "thinking": "🤔", "client": "✅", "refused": "❌", "skipped": "⏭",
+    "thinking": "🤔", "client": "✅", "refused": "❌", "skipped": "⏭", "not_target": "🚫",
 }
 RELEVANCE_LABEL = {"A": "⭐", "B": "○", "C": "·"}
 PER_PAGE = 5
@@ -108,6 +109,8 @@ def init_db():
             );
         """)
         sync_csv_to_db(cur)
+        mark_not_target(cur)
+        mark_check(cur)
 
 
 def sync_csv_to_db(cur):
@@ -136,6 +139,54 @@ def sync_csv_to_db(cur):
             added += 1
     if added:
         print(f"[i] Добавлено новых компаний из CSV: {added}")
+
+
+def mark_not_target(cur):
+    """Помечает нецелевые из not_target.csv (только not_called)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "not_target.csv")
+    if not os.path.exists(path):
+        return
+    marked = 0
+    with open(path, encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            name = (row.get("name") or "").strip()
+            if not name:
+                continue
+            phone = (row.get("allPhones") or row.get("phone") or "").strip()
+            city = (row.get("searchCity") or row.get("city") or "").strip()
+            cur.execute(
+                "UPDATE clients SET status = 'not_target', updated_at = NOW() "
+                "WHERE name = %s AND COALESCE(city, '') = %s AND COALESCE(phone, '') = %s "
+                "AND status = 'not_called';",
+                (name, city, phone),
+            )
+            marked += cur.rowcount
+    if marked:
+        print(f"[i] Помечено нецелевых: {marked}")
+
+
+def mark_check(cur):
+    """Ставит заметку проверить для компаний из check.csv (статус не меняем)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check.csv")
+    if not os.path.exists(path):
+        return
+    marked = 0
+    with open(path, encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            name = (row.get("name") or "").strip()
+            if not name:
+                continue
+            phone = (row.get("allPhones") or row.get("phone") or "").strip()
+            city = (row.get("searchCity") or row.get("city") or "").strip()
+            cur.execute(
+                "UPDATE clients SET note = 'проверить', updated_at = NOW() "
+                "WHERE name = %s AND COALESCE(city, '') = %s AND COALESCE(phone, '') = %s "
+                "AND status = 'not_called' AND COALESCE(note, '') = '';",
+                (name, city, phone),
+            )
+            marked += cur.rowcount
+    if marked:
+        print(f"[i] Помечено проверить: {marked}")
 
 
 REL_ORDER_SQL = "CASE relevance WHEN 'A' THEN 1 WHEN 'B' THEN 2 WHEN 'C' THEN 3 ELSE 4 END"
@@ -285,6 +336,7 @@ def client_card_markup(cid):
         types.InlineKeyboardButton("❌ Отказ", callback_data=f"crm:set:{cid}:refused"),
         types.InlineKeyboardButton("⏭ Пропустить", callback_data=f"crm:set:{cid}:skipped"),
     )
+    m.add(types.InlineKeyboardButton("🚫 Нецелевая", callback_data=f"crm:set:{cid}:not_target"))
     m.add(types.InlineKeyboardButton("◀️ В CRM", callback_data="crm:menu"))
     return m
 
@@ -300,6 +352,7 @@ def skipped_card_markup(cid):
         types.InlineKeyboardButton("📨 КП", callback_data=f"crm:sets:{cid}:kp_sent"),
         types.InlineKeyboardButton("❌ Отказ", callback_data=f"crm:sets:{cid}:refused"),
     )
+    m.add(types.InlineKeyboardButton("🚫 Нецелевая", callback_data=f"crm:sets:{cid}:not_target"))
     m.add(types.InlineKeyboardButton("⏭ Следующий пропущенный", callback_data="crm:skipped"))
     m.add(types.InlineKeyboardButton("◀️ В CRM", callback_data="crm:menu"))
     return m
@@ -379,8 +432,9 @@ def render_company_card(city_idx, page, cid):
         f"{mark} <b>{esc(client['name'])}</b>\n\n"
         f"🏙 {esc(client['city'] or '—')}\n📞 {esc(client['phone'] or '—')}\n"
         f"✉️ {esc(client['email'] or '—')}\n\n"
-        f"📊 Статус: {status}\n\n"
-        f"Выбери новое действие:"
+        f"📊 Статус: {status}\n"
+        + (f"📝 Заметка: {esc(client.get('note') or '')}\n" if (client.get('note') or '').strip() else "")
+        + "\nВыбери новое действие:"
     )
     p = f"{city_idx}:{page}:{cid}"
     back.add(
@@ -395,6 +449,7 @@ def render_company_card(city_idx, page, cid):
         types.InlineKeyboardButton("❌ Отказ", callback_data=f"cs:{p}:refused"),
         types.InlineKeyboardButton("⏭ Пропустить", callback_data=f"cs:{p}:skipped"),
     )
+    back.add(types.InlineKeyboardButton("🚫 Нецелевая", callback_data=f"cs:{p}:not_target"))
     back.add(types.InlineKeyboardButton("↩️ К списку", callback_data=f"page:{city_idx}:{page}"))
     back.add(types.InlineKeyboardButton("🏠 В меню", callback_data="menu:start"))
     return text, back
@@ -414,7 +469,9 @@ def render_client_card(client):
     text = (
         f"{mark} <b>{esc(client['name'])}</b>\n\n🏙 {esc(client['city'] or '—')}\n"
         f"📞 {esc(client['phone'] or '—')}\n✉️ {esc(client['email'] or '—')}\n"
-        f"📊 Статус: {status}\n📋 Осталось: <b>{queue}</b>\n\nВыбери действие:"
+        f"📊 Статус: {status}\n"
+        + (f"📝 Заметка: {esc(client.get('note') or '')}\n" if (client.get('note') or '').strip() else "")
+        + f"📋 Осталось: <b>{queue}</b>\n\nВыбери действие:"
     )
     return text, client_card_markup(client["id"])
 
