@@ -1,10 +1,12 @@
 import os
+import re
 import csv
 import html
 import telebot
 import requests
 import psycopg2
 from contextlib import contextmanager
+from datetime import date, timedelta
 from urllib.parse import quote
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
@@ -63,6 +65,12 @@ CITIES_PER_PAGE = 30
 
 # Чаты, ожидающие ввод города для погоды
 WEATHER_WAIT = set()
+# Ожидание текста заметки: chat_id -> ("crm", cid) | ("comp", city_idx, page, cid)
+NOTE_WAIT = {}
+# Ожидание даты перезвона: chat_id -> cid
+CB_WAIT = {}
+# Фильтр очереди CRM (приоритет и город)
+CRM_FILTER = {"prio": 0, "city": ""}
 
 # ───────────────────────── База данных ─────────────────────────
 _pool = None
@@ -123,6 +131,7 @@ def ensure_columns(cur):
     cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS categories TEXT DEFAULT '';")
     cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS reason TEXT DEFAULT '';")
     cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS contact_score INTEGER;")
+    cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS callback_at TIMESTAMP;")
 
 
 def _norm_key(s):
@@ -280,12 +289,25 @@ def get_stats():
         return cur.fetchone()[0], stats
 
 
-def get_next_client(status="not_called"):
+def _queue_where(status, prio=None, city=None):
+    sql = "status = %s AND priority IS NOT NULL"
+    params = [status]
+    if prio:
+        sql += " AND priority = %s"
+        params.append(prio)
+    if city:
+        sql += " AND city = %s"
+        params.append(city)
+    return sql, params
+
+
+def get_next_client(status="not_called", prio=None, city=None):
+    where, params = _queue_where(status, prio, city)
     with db(True) as cur:
         cur.execute(
-            "SELECT * FROM clients WHERE status = %s AND priority IS NOT NULL "
+            f"SELECT * FROM clients WHERE {where} "
             "ORDER BY priority, contact_score DESC NULLS LAST, id LIMIT 1;",
-            (status,),
+            tuple(params),
         )
         return cur.fetchone()
 
@@ -296,10 +318,10 @@ def count_status(status):
         return cur.fetchone()[0]
 
 
-def count_queue(status):
+def count_queue(status, prio=None, city=None):
+    where, params = _queue_where(status, prio, city)
     with db() as cur:
-        cur.execute(
-            "SELECT COUNT(*) FROM clients WHERE status = %s AND priority IS NOT NULL;", (status,))
+        cur.execute(f"SELECT COUNT(*) FROM clients WHERE {where};", tuple(params))
         return cur.fetchone()[0]
 
 
@@ -311,6 +333,89 @@ def set_status(client_id, status):
             "UPDATE clients SET status = %s, updated_at = NOW() WHERE id = %s;",
             (status, client_id),
         )
+
+
+def set_note(cid, note):
+    with db() as cur:
+        cur.execute("UPDATE clients SET note = %s, updated_at = NOW() WHERE id = %s;", (note, cid))
+
+
+def set_callback_at(cid, dt):
+    with db() as cur:
+        cur.execute(
+            "UPDATE clients SET callback_at = %s, updated_at = NOW() WHERE id = %s;",
+            (dt, cid),
+        )
+
+
+def clear_callback(cid):
+    with db() as cur:
+        cur.execute("UPDATE clients SET callback_at = NULL WHERE id = %s;", (cid,))
+
+
+def count_due_callbacks():
+    with db() as cur:
+        cur.execute(
+            "SELECT COUNT(*) FROM clients WHERE callback_at IS NOT NULL AND callback_at <= NOW() "
+            "AND status NOT IN ('client', 'refused', 'not_target', 'not_called');"
+        )
+        return cur.fetchone()[0]
+
+
+def get_due_callback():
+    with db(True) as cur:
+        cur.execute(
+            "SELECT * FROM clients WHERE callback_at IS NOT NULL AND callback_at <= NOW() "
+            "AND status NOT IN ('client', 'refused', 'not_target', 'not_called') "
+            "ORDER BY callback_at, id LIMIT 1;"
+        )
+        return cur.fetchone()
+
+
+def get_last_changed():
+    with db(True) as cur:
+        cur.execute(
+            "SELECT * FROM clients WHERE priority IS NOT NULL AND status <> 'not_called' "
+            "ORDER BY updated_at DESC NULLS LAST, id DESC LIMIT 1;"
+        )
+        return cur.fetchone()
+
+
+def parse_cb_date(s):
+    s = (s or "").strip().lower()
+    today = date.today()
+    if s == "сегодня":
+        return today
+    if s == "завтра":
+        return today + timedelta(days=1)
+    if s == "послезавтра":
+        return today + timedelta(days=2)
+    m = re.match(r"^через\s+(\d+)\s*(?:день|дня|дней)$", s)
+    if m:
+        return today + timedelta(days=int(m.group(1)))
+    if s == "через неделю":
+        return today + timedelta(days=7)
+    m = re.match(r"^(\d{1,2})[.\-/](\d{1,2})(?:[.\-/](\d{2,4}))?$", s)
+    if m:
+        d, mo = int(m.group(1)), int(m.group(2))
+        y = m.group(3)
+        if y:
+            y = int(y)
+            if y < 100:
+                y += 2000
+        else:
+            y = today.year
+        try:
+            dt = date(y, mo, d)
+        except ValueError:
+            return None
+        if not m.group(3) and dt < today:
+            try:
+                dt = date(y + 1, mo, d)
+            except ValueError:
+                return None
+        return dt
+    return None
 
 
 def get_client(cid):
@@ -399,13 +504,36 @@ def back_to_menu_btn():
     return m
 
 
+def filter_desc():
+    p = f"приоритет {CRM_FILTER['prio']}" if CRM_FILTER.get("prio") else "все приоритеты"
+    c = CRM_FILTER.get("city") or "все города"
+    return f"{p} · {c}"
+
+
 def crm_menu():
-    queue = count_queue("not_called")
-    skipped = count_queue("skipped")
-    m = types.InlineKeyboardMarkup(row_width=2)
+    f = CRM_FILTER
+    prio = f["prio"] or None
+    city = f["city"] or None
+    queue = count_queue("not_called", prio, city)
+    skipped = count_queue("skipped", prio, city)
+    due = count_due_callbacks()
+    m = types.InlineKeyboardMarkup(row_width=3)
     m.add(types.InlineKeyboardButton(f"📞 Обзвон ({queue})", callback_data="crm:next"))
+    if due > 0:
+        m.add(types.InlineKeyboardButton(f"📅 Перезвоны ({due})", callback_data="crm:cbn"))
     if skipped > 0:
         m.add(types.InlineKeyboardButton(f"⏭ Пропущенные ({skipped})", callback_data="crm:skipped"))
+    m.row(
+        types.InlineKeyboardButton("🏷 1", callback_data="crm:prio:1"),
+        types.InlineKeyboardButton("🏷 2", callback_data="crm:prio:2"),
+        types.InlineKeyboardButton("🏷 3", callback_data="crm:prio:3"),
+    )
+    m.add(types.InlineKeyboardButton("🏷 Все приоритеты", callback_data="crm:prio:0"))
+    if city:
+        m.add(types.InlineKeyboardButton(f"🏙 {city} ✖️", callback_data="crm:cityclear"))
+    else:
+        m.add(types.InlineKeyboardButton("🏙 Выбрать город", callback_data="crm:citypick"))
+    m.add(types.InlineKeyboardButton("🕘 Вернуть последнюю в очередь", callback_data="crm:undo"))
     m.add(types.InlineKeyboardButton("🏠 В меню", callback_data="menu:start"))
     return m
 
@@ -425,6 +553,10 @@ def client_card_markup(cid, map_url=""):
     m.add(
         types.InlineKeyboardButton("❌ Отказ", callback_data=f"crm:set:{cid}:refused"),
         types.InlineKeyboardButton("⏭ Пропустить", callback_data=f"crm:set:{cid}:skipped"),
+    )
+    m.add(
+        types.InlineKeyboardButton("📝 Заметка", callback_data=f"crm:note:{cid}"),
+        types.InlineKeyboardButton("📅 Перезвонить", callback_data=f"crm:cbdate:{cid}"),
     )
     m.add(types.InlineKeyboardButton("🚫 Нецелевая", callback_data=f"crm:set:{cid}:not_target"))
     m.add(types.InlineKeyboardButton("◀️ В CRM", callback_data="crm:menu"))
@@ -553,6 +685,9 @@ def render_company_card(city_idx, page, cid):
         types.InlineKeyboardButton("⏭ Пропустить", callback_data=f"cs:{p}:skipped"),
     )
     back.add(types.InlineKeyboardButton("🚫 Нецелевая", callback_data=f"cs:{p}:not_target"))
+    back.add(types.InlineKeyboardButton("📝 Заметка", callback_data=f"cnote:{city_idx}:{page}:{cid}"))
+    if client["status"] != "not_called":
+        back.add(types.InlineKeyboardButton("↩️ Вернуть в очередь", callback_data=f"cs:{p}:not_called"))
     if (client.get("map_url") or "").strip():
         back.add(types.InlineKeyboardButton("🗺 Открыть в 2ГИС", url=client["map_url"].strip()))
     back.add(types.InlineKeyboardButton("↩️ К списку", callback_data=f"page:{city_idx}:{page}"))
@@ -570,7 +705,7 @@ def render_client_card(client):
         return "✅ <b>Очередь пуста!</b>", m
     mark = RELEVANCE_LABEL.get(client["relevance"], "")
     status = STATUS_LABELS.get(client["status"], client["status"])
-    queue = count_queue("not_called")
+    queue = count_queue("not_called", CRM_FILTER["prio"] or None, CRM_FILTER["city"] or None)
     text = (
         f"{mark} <b>{esc(client['name'])}</b>\n\n🏙 {esc(client['city'] or '—')}\n"
         + candidate_lines(client)
@@ -585,7 +720,7 @@ def render_client_card(client):
 def render_skipped_card(client):
     if not client:
         return "✅ Пропущенных нет!", crm_menu()
-    skipped = count_queue("skipped")
+    skipped = count_queue("skipped", CRM_FILTER["prio"] or None, CRM_FILTER["city"] or None)
     text = (
         f"⏭ <b>{esc(client['name'])}</b>\n\n🏙 {esc(client['city'] or '—')}\n"
         f"📞 {esc(client['phone'] or '—')}\n✉️ {esc(client['email'] or '—')}\n"
@@ -595,11 +730,81 @@ def render_skipped_card(client):
     return text, skipped_card_markup(client["id"])
 
 
+def queue_cities():
+    with db() as cur:
+        cur.execute(
+            "SELECT city, COUNT(*) FROM clients WHERE status = 'not_called' AND priority IS NOT NULL "
+            "AND city IS NOT NULL AND city <> '' GROUP BY city ORDER BY COUNT(*) DESC, city LIMIT 24;"
+        )
+        return cur.fetchall()
+
+
+def render_city_picker():
+    rows = queue_cities()
+    m = types.InlineKeyboardMarkup(row_width=3)
+    for city, cnt in rows:
+        m.add(types.InlineKeyboardButton(f"{city} ({cnt})", callback_data=f"crm:cityset:{city}"))
+    m.add(types.InlineKeyboardButton("◀️ В CRM", callback_data="crm:menu"))
+    return "🏙 Выбери город (топ-24 по очереди):", m
+
+
+def render_due_card(client):
+    if not client:
+        return "✅ Перезвонов на сегодня нет!", crm_menu()
+    due = count_due_callbacks()
+    dt = client.get("callback_at")
+    when = dt.strftime("%d.%m.%Y") if dt else "—"
+    text = (
+        f"📅 <b>{esc(client['name'])}</b>\n\n🏙 {esc(client['city'] or '—')}\n"
+        + candidate_lines(client)
+        + f"📞 {esc(client['phone'] or '—')}\n✉️ {esc(client['email'] or '—')}\n"
+        f"📊 {STATUS_LABELS.get(client['status'], client['status'])}\n"
+        f"📅 Перезвонить: <b>{when}</b>\n"
+        + (f"📝 Заметка: {esc(client.get('note') or '')}\n" if (client.get("note") or "").strip() else "")
+        + f"⏰ Всего к перезвону: <b>{due}</b>"
+    )
+    m = types.InlineKeyboardMarkup(row_width=2)
+    m.add(
+        types.InlineKeyboardButton("📞 Дозвонились", callback_data=f"cbc:{client['id']}:called"),
+        types.InlineKeyboardButton("📨 КП", callback_data=f"cbc:{client['id']}:kp_sent"),
+    )
+    m.add(
+        types.InlineKeyboardButton("🤔 Думает", callback_data=f"cbc:{client['id']}:thinking"),
+        types.InlineKeyboardButton("✅ Клиент", callback_data=f"cbc:{client['id']}:client"),
+    )
+    m.add(
+        types.InlineKeyboardButton("❌ Отказ", callback_data=f"cbc:{client['id']}:refused"),
+        types.InlineKeyboardButton("⏭ Пропустить", callback_data=f"cbc:{client['id']}:skipped"),
+    )
+    m.add(types.InlineKeyboardButton("📅 Другая дата", callback_data=f"crm:cbdate:{client['id']}"))
+    m.add(types.InlineKeyboardButton("🚫 Нецелевая", callback_data=f"cbc:{client['id']}:not_target"))
+    m.add(types.InlineKeyboardButton("◀️ В CRM", callback_data="crm:menu"))
+    return text, m
+
+
+def render_undo_card(client):
+    if not client:
+        return "Нет компаний с изменённым статусом.", crm_menu()
+    text = (
+        f"🕘 <b>Последняя изменённая</b>\n\n"
+        f"<b>{esc(client['name'])}</b>\n\n🏙 {esc(client['city'] or '—')}\n"
+        f"📞 {esc(client['phone'] or '—')}\n"
+        f"📊 Статус: {STATUS_LABELS.get(client['status'], client['status'])}\n"
+        + (f"📝 Заметка: {esc(client.get('note') or '')}\n" if (client.get("note") or "").strip() else "")
+    )
+    m = types.InlineKeyboardMarkup()
+    m.add(types.InlineKeyboardButton("↩️ Вернуть в очередь", callback_data=f"crm:back:{client['id']}"))
+    m.add(types.InlineKeyboardButton("◀️ В CRM", callback_data="crm:menu"))
+    return text, m
+
+
 def show_crm_menu(call):
     total, stats = get_stats()
+    f = CRM_FILTER
     text = ("📋 <b>CRM — учёт клиентов</b>\n\n"
             f"Всего в базе: <b>{total}</b>\n"
-            f"🎯 В очереди обзвона (кандидаты ТБСУ): <b>{count_queue('not_called')}</b>\n\n")
+            f"🎯 В очереди обзвона (кандидаты ТБСУ): <b>{count_queue('not_called', f['prio'] or None, f['city'] or None)}</b>\n"
+            f"🎚 Фильтр: {esc(filter_desc())}\n\n")
     for key, label in STATUS_LABELS.items():
         text += f"{label}: <b>{stats.get(key, 0)}</b>\n"
     safe_edit(call, text, crm_menu())
@@ -614,6 +819,8 @@ def cmd_myid(message):
 @bot.message_handler(commands=['start'])
 def cmd_start(message):
     WEATHER_WAIT.discard(message.chat.id)
+    NOTE_WAIT.pop(message.chat.id, None)
+    CB_WAIT.pop(message.chat.id, None)
     bot.send_message(
         message.chat.id,
         f"Привет, {esc(message.from_user.first_name or '')}! Выбери раздел:",
@@ -676,6 +883,8 @@ def cb_page(call):
 @bot.callback_query_handler(func=lambda call: call.data.startswith("comp:"))
 def cb_comp(call):
     bot.answer_callback_query(call.id)
+    NOTE_WAIT.pop(call.message.chat.id, None)
+    CB_WAIT.pop(call.message.chat.id, None)
     _, city_idx, page, cid = call.data.split(":")
     text, markup = render_company_card(int(city_idx), int(page), int(cid))
     safe_edit(call, text, markup)
@@ -705,14 +914,16 @@ def cb_crm_menu(call):
 @bot.callback_query_handler(func=lambda call: call.data == "crm:next")
 def cb_crm_next(call):
     bot.answer_callback_query(call.id)
-    text, markup = render_client_card(get_next_client("not_called"))
+    NOTE_WAIT.pop(call.message.chat.id, None)
+    CB_WAIT.pop(call.message.chat.id, None)
+    text, markup = render_client_card(get_next_client("not_called", CRM_FILTER["prio"] or None, CRM_FILTER["city"] or None))
     safe_edit(call, text, markup)
 
 
 @bot.callback_query_handler(func=lambda call: call.data == "crm:skipped")
 def cb_crm_skipped(call):
     bot.answer_callback_query(call.id)
-    text, markup = render_skipped_card(get_next_client("skipped"))
+    text, markup = render_skipped_card(get_next_client("skipped", CRM_FILTER["prio"] or None, CRM_FILTER["city"] or None))
     safe_edit(call, text, markup)
 
 
@@ -724,10 +935,146 @@ def cb_crm_set(call):
     set_status(cid, status)
     bot.answer_callback_query(call.id, f"Статус: {STATUS_LABELS.get(status, status)}")
     if from_skipped:
-        text, markup = render_skipped_card(get_next_client("skipped"))
+        text, markup = render_skipped_card(get_next_client("skipped", CRM_FILTER["prio"] or None, CRM_FILTER["city"] or None))
     else:
-        text, markup = render_client_card(get_next_client("not_called"))
+        text, markup = render_client_card(get_next_client("not_called", CRM_FILTER["prio"] or None, CRM_FILTER["city"] or None))
     safe_edit(call, text, markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "crm:cbn")
+def cb_crm_cbn(call):
+    bot.answer_callback_query(call.id)
+    NOTE_WAIT.pop(call.message.chat.id, None)
+    CB_WAIT.pop(call.message.chat.id, None)
+    text, markup = render_due_card(get_due_callback())
+    safe_edit(call, text, markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cbc:"))
+def cb_cbc(call):
+    _, cid, status = call.data.split(":")
+    cid = int(cid)
+    set_status(cid, status)
+    clear_callback(cid)
+    bot.answer_callback_query(call.id, f"Статус: {STATUS_LABELS.get(status, status)}")
+    text, markup = render_due_card(get_due_callback())
+    safe_edit(call, text, markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "crm:undo")
+def cb_crm_undo(call):
+    bot.answer_callback_query(call.id)
+    NOTE_WAIT.pop(call.message.chat.id, None)
+    CB_WAIT.pop(call.message.chat.id, None)
+    text, markup = render_undo_card(get_last_changed())
+    safe_edit(call, text, markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("crm:back:"))
+def cb_crm_back(call):
+    cid = int(call.data.split(":")[2])
+    set_status(cid, "not_called")
+    clear_callback(cid)
+    bot.answer_callback_query(call.id, "↩️ Возвращена в очередь")
+    show_crm_menu(call)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("crm:prio:"))
+def cb_crm_prio(call):
+    CRM_FILTER["prio"] = int(call.data.split(":")[2])
+    bot.answer_callback_query(call.id)
+    show_crm_menu(call)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "crm:citypick")
+def cb_crm_citypick(call):
+    bot.answer_callback_query(call.id)
+    text, markup = render_city_picker()
+    safe_edit(call, text, markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("crm:cityset:"))
+def cb_crm_cityset(call):
+    CRM_FILTER["city"] = call.data.split(":", 2)[2]
+    bot.answer_callback_query(call.id)
+    show_crm_menu(call)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "crm:cityclear")
+def cb_crm_cityclear(call):
+    CRM_FILTER["city"] = ""
+    bot.answer_callback_query(call.id)
+    show_crm_menu(call)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("crm:note:"))
+def cb_crm_note(call):
+    cid = int(call.data.split(":")[2])
+    client = get_client(cid)
+    if not client:
+        bot.answer_callback_query(call.id)
+        return
+    NOTE_WAIT[call.message.chat.id] = ("crm", cid)
+    CB_WAIT.pop(call.message.chat.id, None)
+    bot.answer_callback_query(call.id)
+    m = types.InlineKeyboardMarkup()
+    m.add(types.InlineKeyboardButton("✖️ Отмена", callback_data="crm:nocancel"))
+    bot.send_message(
+        call.message.chat.id,
+        f"📝 Напиши заметку для <b>{esc(client['name'])}</b>:",
+        reply_markup=m, parse_mode="HTML",
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cnote:"))
+def cb_cnote(call):
+    _, city_idx, page, cid = call.data.split(":")
+    cid = int(cid)
+    client = get_client(cid)
+    if not client:
+        bot.answer_callback_query(call.id)
+        return
+    NOTE_WAIT[call.message.chat.id] = ("comp", int(city_idx), int(page), cid)
+    CB_WAIT.pop(call.message.chat.id, None)
+    bot.answer_callback_query(call.id)
+    m = types.InlineKeyboardMarkup()
+    m.add(types.InlineKeyboardButton("✖️ Отмена", callback_data="crm:nocancel"))
+    bot.send_message(
+        call.message.chat.id,
+        f"📝 Напиши заметку для <b>{esc(client['name'])}</b>:",
+        reply_markup=m, parse_mode="HTML",
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("crm:cbdate:"))
+def cb_crm_cbdate(call):
+    cid = int(call.data.split(":")[2])
+    client = get_client(cid)
+    if not client:
+        bot.answer_callback_query(call.id)
+        return
+    CB_WAIT[call.message.chat.id] = cid
+    NOTE_WAIT.pop(call.message.chat.id, None)
+    bot.answer_callback_query(call.id)
+    m = types.InlineKeyboardMarkup()
+    m.add(types.InlineKeyboardButton("✖️ Отмена", callback_data="crm:nocancel"))
+    bot.send_message(
+        call.message.chat.id,
+        f"📅 Когда перезвонить <b>{esc(client['name'])}</b>?\n\n"
+        "Напиши дату: <code>15.01</code>, <code>15.01.2027</code>, «завтра», «через 3 дня».",
+        reply_markup=m, parse_mode="HTML",
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "crm:nocancel")
+def cb_nocancel(call):
+    NOTE_WAIT.pop(call.message.chat.id, None)
+    CB_WAIT.pop(call.message.chat.id, None)
+    bot.answer_callback_query(call.id, "Отменено")
+    try:
+        bot.edit_message_text("✖️ Отменено.", call.message.chat.id, call.message.message_id)
+    except Exception:
+        pass
 
 
 # ───────────────────────── Погода ─────────────────────────
@@ -796,9 +1143,35 @@ def try_wttr(city):
 
 @bot.message_handler(content_types=['text'], func=lambda m: True)
 def on_text(message):
+    chat_id = message.chat.id
+    if chat_id in NOTE_WAIT:
+        state = NOTE_WAIT.pop(chat_id)
+        set_note(state[-1], (message.text or "").strip())
+        if state[0] == "comp":
+            text, markup = render_company_card(state[1], state[2], state[3])
+        else:
+            client = get_client(state[1])
+            text, markup = render_client_card(client)
+        bot.send_message(chat_id, "📝 Заметка сохранена.\n\n" + text, reply_markup=markup, parse_mode="HTML")
+        return
+    if chat_id in CB_WAIT:
+        cid = CB_WAIT[chat_id]
+        dt = parse_cb_date(message.text)
+        if dt is None:
+            bot.reply_to(message, "Не понял дату. Напиши, например: <code>15.01</code> или «завтра».", parse_mode="HTML")
+            return
+        CB_WAIT.pop(chat_id, None)
+        client = get_client(cid)
+        if client and client.get("status") in ("not_called", "skipped"):
+            set_status(cid, "called")
+        set_callback_at(cid, dt)
+        bot.send_message(chat_id, f"📅 Перезвонить: <b>{dt.strftime('%d.%m.%Y')}</b>", parse_mode="HTML")
+        text, markup = render_client_card(get_next_client("not_called", CRM_FILTER["prio"] or None, CRM_FILTER["city"] or None))
+        bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
+        return
     # Погоду показываем только если нажата кнопка «🌤 Погода»
-    if message.chat.id not in WEATHER_WAIT:
-        bot.send_message(message.chat.id, "Выбери раздел:", reply_markup=main_menu())
+    if chat_id not in WEATHER_WAIT:
+        bot.send_message(chat_id, "Выбери раздел:", reply_markup=main_menu())
         return
     try:
         city = message.text.strip()
