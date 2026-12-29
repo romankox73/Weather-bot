@@ -71,6 +71,8 @@ NOTE_WAIT = {}
 CB_WAIT = {}
 # Фильтр очереди CRM (приоритет и город)
 CRM_FILTER = {"prio": 0, "city": ""}
+# Раздел «Буровые»: показывать только кандидатов ТБСУ
+BUR_ONLY_CAND = False
 
 # ───────────────────────── База данных ─────────────────────────
 _pool = None
@@ -426,16 +428,29 @@ def get_client(cid):
 
 def get_cities():
     with db() as cur:
-        cur.execute("SELECT DISTINCT city FROM clients WHERE city IS NOT NULL AND city <> '' ORDER BY city;")
+        if BUR_ONLY_CAND:
+            cur.execute(
+                "SELECT DISTINCT city FROM clients WHERE city IS NOT NULL AND city <> '' "
+                "AND priority IS NOT NULL ORDER BY city;"
+            )
+        else:
+            cur.execute(
+                "SELECT DISTINCT city FROM clients WHERE city IS NOT NULL AND city <> '' ORDER BY city;"
+            )
         return [r[0] for r in cur.fetchall()]
 
 
-def get_city_clients(city):
+def get_city_clients(city, only_candidates=None):
+    if only_candidates is None:
+        only_candidates = BUR_ONLY_CAND
+    if only_candidates:
+        where = "city = %s AND priority IS NOT NULL"
+        order = "priority, contact_score DESC NULLS LAST, id"
+    else:
+        where = "city = %s"
+        order = f"{REL_ORDER_SQL}, id"
     with db(True) as cur:
-        cur.execute(
-            f"SELECT * FROM clients WHERE city = %s ORDER BY {REL_ORDER_SQL}, id;",
-            (city,),
-        )
+        cur.execute(f"SELECT * FROM clients WHERE {where} ORDER BY {order};", (city,))
         return cur.fetchall()
 
 
@@ -597,6 +612,9 @@ def cities_menu(page=0):
         info = types.InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="noop")
         nxt = types.InlineKeyboardButton("▶️", callback_data=f"cities:{page + 1}") if page < total_pages - 1 else types.InlineKeyboardButton("·", callback_data="noop")
         m.row(prev_btn, info, nxt)
+    m.add(types.InlineKeyboardButton(
+        f"🏷 Только кандидаты ТБСУ: {'ВКЛ' if BUR_ONLY_CAND else 'ВЫКЛ'}",
+        callback_data="bur:toggle"))
     m.add(types.InlineKeyboardButton("◀️ В меню", callback_data="menu:start"))
     return len(cities), m
 
@@ -615,12 +633,14 @@ def render_companies(city_idx, page):
     start = page * PER_PAGE
     chunk = items[start:start + PER_PAGE]
 
-    text = f"🏢 <b>{esc(city)}</b> — всего {total}\n⭐ {a}  ○ {b}  · {c}\n\n"
+    mode = " · 🏷 только кандидаты ТБСУ" if BUR_ONLY_CAND else ""
+    text = f"🏢 <b>{esc(city)}</b> — всего {total}{mode}\n⭐ {a}  ○ {b}  · {c}\n\n"
     for i, item in enumerate(chunk, start=start + 1):
         mark = RELEVANCE_LABEL.get(item["relevance"], "")
         status_e = STATUS_EMOJI.get(item["status"], "")
+        pr = f"🏷{item['priority']} " if item.get("priority") else ""
         text += (
-            f"{mark} <b>{i}. {esc(item['name'])}</b>  {status_e}\n"
+            f"{mark} <b>{i}. {esc(item['name'])}</b>  {pr}{status_e}\n"
             f"📞 {esc(item['phone'] or '—')}\n✉️ {esc(item['email'] or '—')}\n\n"
         )
     text += f"Страница {page + 1} из {total_pages}"
@@ -636,6 +656,9 @@ def render_companies(city_idx, page):
     ]
     if num_btns:
         m.row(*num_btns)
+    m.add(types.InlineKeyboardButton(
+        f"🏷 Только кандидаты ТБСУ: {'ВКЛ' if BUR_ONLY_CAND else 'ВЫКЛ'}",
+        callback_data=f"bur:tg:{city_idx}:{page}"))
     m.add(types.InlineKeyboardButton("◀️ К городам", callback_data="menu:bur"))
     m.add(types.InlineKeyboardButton("🏠 В меню", callback_data="menu:start"))
     return text, m
@@ -861,7 +884,50 @@ def cb_menu_bur(call):
     if not count:
         safe_edit(call, "База пуста.", back_to_menu_btn())
         return
-    safe_edit(call, f"🏢 Выбери город ({count}):", markup)
+    mode = " · 🏷 только кандидаты ТБСУ" if BUR_ONLY_CAND else ""
+    safe_edit(call, f"🏢 Выбери город ({count}){mode}:", markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "bur:toggle")
+def cb_bur_toggle(call):
+    global BUR_ONLY_CAND
+    BUR_ONLY_CAND = not BUR_ONLY_CAND
+    bot.answer_callback_query(
+        call.id, "Только кандидаты: ВКЛ" if BUR_ONLY_CAND else "Только кандидаты: ВЫКЛ")
+    count, markup = cities_menu(0)
+    if not count:
+        safe_edit(call, "База пуста.", back_to_menu_btn())
+        return
+    mode = " · 🏷 только кандидаты ТБСУ" if BUR_ONLY_CAND else ""
+    safe_edit(call, f"🏢 Выбери город ({count}){mode}:", markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("bur:tg:"))
+def cb_bur_tg(call):
+    global BUR_ONLY_CAND
+    _, _, city_idx, page = call.data.split(":")
+    city_idx, page = int(city_idx), int(page)
+    cities_before = get_cities()
+    city_name = cities_before[city_idx] if 0 <= city_idx < len(cities_before) else None
+    BUR_ONLY_CAND = not BUR_ONLY_CAND
+    bot.answer_callback_query(
+        call.id, "Только кандидаты: ВКЛ" if BUR_ONLY_CAND else "Только кандидаты: ВЫКЛ")
+    if city_name:
+        cities_after = get_cities()
+        if city_name in cities_after:
+            text, markup = render_companies(cities_after.index(city_name), 0)
+            safe_edit(call, text, markup)
+            return
+        if BUR_ONLY_CAND:
+            count, markup = cities_menu(0)
+            safe_edit(
+                call,
+                f"В городе {esc(city_name)} нет кандидатов ТБСУ.\n\n🏢 Выбери город ({count}):",
+                markup,
+            )
+            return
+    text, markup = render_companies(city_idx, page)
+    safe_edit(call, text, markup)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("city:"))
