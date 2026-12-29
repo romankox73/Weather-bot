@@ -720,12 +720,16 @@ def render_company_card(city_idx, page, cid):
 
 def render_client_card(client):
     if not client:
-        skipped = count_queue("skipped")
+        skipped = count_queue("skipped", CRM_FILTER["prio"] or None, CRM_FILTER["city"] or None)
         m = types.InlineKeyboardMarkup()
         if skipped > 0:
             m.add(types.InlineKeyboardButton(f"⏭ К пропущенным ({skipped})", callback_data="crm:skipped"))
+        head = "✅ <b>Очередь пуста!</b>"
+        if CRM_FILTER["prio"] or CRM_FILTER["city"]:
+            head += f"\n🎚 Фильтр: {esc(filter_desc())}"
+            m.add(types.InlineKeyboardButton("✖️ Сбросить фильтр", callback_data="crm:reset"))
         m.add(types.InlineKeyboardButton("◀️ В CRM", callback_data="crm:menu"))
-        return "✅ <b>Очередь пуста!</b>", m
+        return head, m
     mark = RELEVANCE_LABEL.get(client["relevance"], "")
     status = STATUS_LABELS.get(client["status"], client["status"])
     queue = count_queue("not_called", CRM_FILTER["prio"] or None, CRM_FILTER["city"] or None)
@@ -735,6 +739,7 @@ def render_client_card(client):
         + f"📞 {esc(client['phone'] or '—')}\n✉️ {esc(client['email'] or '—')}\n"
         f"📊 Статус: {status}\n"
         + (f"📝 Заметка: {esc(client.get('note') or '')}\n" if (client.get('note') or '').strip() else "")
+        + (f"🎚 Фильтр: {esc(filter_desc())}\n" if (CRM_FILTER["prio"] or CRM_FILTER["city"]) else "")
         + f"📋 Осталось: <b>{queue}</b>\n\nВыбери действие:"
     )
     return text, client_card_markup(client["id"], client.get("map_url") or "")
@@ -1045,11 +1050,17 @@ def cb_crm_back(call):
     show_crm_menu(call)
 
 
+def open_after_filter(call):
+    client = get_next_client("not_called", CRM_FILTER["prio"] or None, CRM_FILTER["city"] or None)
+    text, markup = render_client_card(client)
+    safe_edit(call, text, markup)
+
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith("crm:prio:"))
 def cb_crm_prio(call):
     CRM_FILTER["prio"] = int(call.data.split(":")[2])
     bot.answer_callback_query(call.id)
-    show_crm_menu(call)
+    open_after_filter(call)
 
 
 @bot.callback_query_handler(func=lambda call: call.data == "crm:citypick")
@@ -1063,13 +1074,21 @@ def cb_crm_citypick(call):
 def cb_crm_cityset(call):
     CRM_FILTER["city"] = call.data.split(":", 2)[2]
     bot.answer_callback_query(call.id)
-    show_crm_menu(call)
+    open_after_filter(call)
 
 
 @bot.callback_query_handler(func=lambda call: call.data == "crm:cityclear")
 def cb_crm_cityclear(call):
     CRM_FILTER["city"] = ""
     bot.answer_callback_query(call.id)
+    open_after_filter(call)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "crm:reset")
+def cb_crm_reset(call):
+    CRM_FILTER["prio"] = 0
+    CRM_FILTER["city"] = ""
+    bot.answer_callback_query(call.id, "Фильтр сброшен")
     show_crm_menu(call)
 
 
