@@ -119,6 +119,7 @@ def init_db():
             );
         """)
         ensure_columns(cur)
+        cur.execute("UPDATE clients SET city = regexp_replace(TRIM(city), '\\s+', ' ', 'g') WHERE city IS NOT NULL AND city <> '';")
         sync_csv_to_db(cur)
         import_candidates(cur)
 
@@ -758,22 +759,38 @@ def render_skipped_card(client):
     return text, skipped_card_markup(client["id"])
 
 
+CITY_PICK_PER_PAGE = 30
+
+
 def queue_cities():
     with db() as cur:
         cur.execute(
             "SELECT city, COUNT(*) FROM clients WHERE status = 'not_called' AND priority IS NOT NULL "
-            "AND city IS NOT NULL AND city <> '' GROUP BY city ORDER BY COUNT(*) DESC, city LIMIT 24;"
+            "AND city IS NOT NULL AND city <> '' GROUP BY city ORDER BY COUNT(*) DESC, city;"
         )
         return cur.fetchall()
 
 
-def render_city_picker():
+def render_city_picker(page=0):
     rows = queue_cities()
+    total = len(rows)
+    total_pages = max(1, (total + CITY_PICK_PER_PAGE - 1) // CITY_PICK_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * CITY_PICK_PER_PAGE
     m = types.InlineKeyboardMarkup(row_width=3)
-    for city, cnt in rows:
-        m.add(types.InlineKeyboardButton(f"{city} ({cnt})", callback_data=f"crm:cityset:{city}"))
+    btns = [
+        types.InlineKeyboardButton(f"{city} ({cnt})", callback_data=f"crm:cityset:{city}")
+        for city, cnt in rows[start:start + CITY_PICK_PER_PAGE]
+    ]
+    if btns:
+        m.add(*btns)
+    if total_pages > 1:
+        prev_btn = types.InlineKeyboardButton("◀️", callback_data=f"crm:citypick:{page - 1}") if page > 0 else types.InlineKeyboardButton("·", callback_data="noop")
+        info = types.InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="noop")
+        nxt = types.InlineKeyboardButton("▶️", callback_data=f"crm:citypick:{page + 1}") if page < total_pages - 1 else types.InlineKeyboardButton("·", callback_data="noop")
+        m.row(prev_btn, info, nxt)
     m.add(types.InlineKeyboardButton("◀️ В CRM", callback_data="crm:menu"))
-    return "🏙 Выбери город (топ-24 по очереди):", m
+    return f"🏙 Выбери город (всего {total}, стр. {page + 1}/{total_pages}):", m
 
 
 def render_due_card(client):
@@ -1063,10 +1080,17 @@ def cb_crm_prio(call):
     open_after_filter(call)
 
 
-@bot.callback_query_handler(func=lambda call: call.data == "crm:citypick")
+@bot.callback_query_handler(func=lambda call: call.data == "crm:citypick" or call.data.startswith("crm:citypick:"))
 def cb_crm_citypick(call):
+    page = 0
+    parts = call.data.split(":")
+    if len(parts) > 2:
+        try:
+            page = int(parts[2])
+        except ValueError:
+            page = 0
     bot.answer_callback_query(call.id)
-    text, markup = render_city_picker()
+    text, markup = render_city_picker(page)
     safe_edit(call, text, markup)
 
 
