@@ -108,9 +108,89 @@ def init_db():
                 updated_at TIMESTAMP DEFAULT NOW()
             );
         """)
+        ensure_columns(cur)
         sync_csv_to_db(cur)
-        mark_not_target(cur)
-        mark_check(cur)
+        import_candidates(cur)
+
+
+def ensure_columns(cur):
+    """Добавляет колонки для слоя кандидатов ТБСУ (идемпотентно)."""
+    cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS priority INTEGER;")
+    cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS grp TEXT DEFAULT '';")
+    cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS address TEXT DEFAULT '';")
+    cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS website TEXT DEFAULT '';")
+    cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS map_url TEXT DEFAULT '';")
+    cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS categories TEXT DEFAULT '';")
+    cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS reason TEXT DEFAULT '';")
+    cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS contact_score INTEGER;")
+
+
+def _norm_key(s):
+    s = (s or "").lower().replace("ё", "е")
+    for ch in '«»"\'':
+        s = s.replace(ch, "")
+    for ch in ".,()/-":
+        s = s.replace(ch, " ")
+    return " ".join(s.split())
+
+
+def import_candidates(cur):
+    """Импорт кандидатов ТБСУ (TBSU_kandidaty.csv): отдельный слой очереди.
+    Существующие компании, статусы и заметки не сбрасываются."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "TBSU_kandidaty.csv")
+    if not os.path.exists(path):
+        return
+    cur.execute("SELECT id, name, COALESCE(city, '') FROM clients;")
+    by_key = {}
+    for cid, name, city in cur.fetchall():
+        by_key.setdefault((_norm_key(name), _norm_key(city)), []).append(cid)
+    added, updated = 0, 0
+    with open(path, encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            name = (row.get("name") or "").strip()
+            if not name:
+                continue
+            city = (row.get("city") or "").strip()
+            phone = (row.get("phone") or "").strip()
+            email = (row.get("email") or "").strip()
+            address = (row.get("address") or "").strip()
+            website = (row.get("website") or "").strip()
+            map_url = (row.get("2gis_url") or "").strip()
+            categories = (row.get("categories") or "").strip()
+            reason = (row.get("reason") or "").strip()
+            grp = (row.get("group") or "").strip()
+            try:
+                priority = int(str(row.get("priority") or "").strip() or 0) or None
+            except ValueError:
+                priority = None
+            try:
+                cscore = int(str(row.get("contact_score") or "").strip() or 0)
+                cscore = cscore if cscore > 0 else None
+            except ValueError:
+                cscore = None
+            ids = by_key.get((_norm_key(name), _norm_key(city))) or []
+            if ids:
+                for cid in ids:
+                    cur.execute(
+                        "UPDATE clients SET priority = %s, grp = %s, address = %s, website = %s, "
+                        "map_url = %s, categories = %s, reason = %s, contact_score = %s, "
+                        "phone = COALESCE(NULLIF(phone, ''), %s), "
+                        "email = COALESCE(NULLIF(email, ''), %s) "
+                        "WHERE id = %s;",
+                        (priority, grp, address, website, map_url, categories, reason, cscore,
+                         phone, email, cid),
+                    )
+                    updated += 1
+            else:
+                cur.execute(
+                    "INSERT INTO clients (name, phone, email, city, priority, grp, address, website, "
+                    "map_url, categories, reason, contact_score) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);",
+                    (name, phone, email, city, priority, grp, address, website, map_url,
+                     categories, reason, cscore),
+                )
+                added += 1
+    print(f"[i] Кандидаты ТБСУ: обновлено {updated}, добавлено {added}")
 
 
 def sync_csv_to_db(cur):
@@ -203,7 +283,8 @@ def get_stats():
 def get_next_client(status="not_called"):
     with db(True) as cur:
         cur.execute(
-            f"SELECT * FROM clients WHERE status = %s ORDER BY {REL_ORDER_SQL}, id LIMIT 1;",
+            "SELECT * FROM clients WHERE status = %s AND priority IS NOT NULL "
+            "ORDER BY priority, contact_score DESC NULLS LAST, id LIMIT 1;",
             (status,),
         )
         return cur.fetchone()
@@ -212,6 +293,13 @@ def get_next_client(status="not_called"):
 def count_status(status):
     with db() as cur:
         cur.execute("SELECT COUNT(*) FROM clients WHERE status = %s;", (status,))
+        return cur.fetchone()[0]
+
+
+def count_queue(status):
+    with db() as cur:
+        cur.execute(
+            "SELECT COUNT(*) FROM clients WHERE status = %s AND priority IS NOT NULL;", (status,))
         return cur.fetchone()[0]
 
 
@@ -312,8 +400,8 @@ def back_to_menu_btn():
 
 
 def crm_menu():
-    queue = count_status("not_called")
-    skipped = count_status("skipped")
+    queue = count_queue("not_called")
+    skipped = count_queue("skipped")
     m = types.InlineKeyboardMarkup(row_width=2)
     m.add(types.InlineKeyboardButton(f"📞 Обзвон ({queue})", callback_data="crm:next"))
     if skipped > 0:
@@ -322,8 +410,10 @@ def crm_menu():
     return m
 
 
-def client_card_markup(cid):
+def client_card_markup(cid, map_url=""):
     m = types.InlineKeyboardMarkup(row_width=2)
+    if map_url:
+        m.add(types.InlineKeyboardButton("🗺 Открыть в 2ГИС", url=map_url))
     m.add(
         types.InlineKeyboardButton("📞 Дозвонились", callback_data=f"crm:set:{cid}:called"),
         types.InlineKeyboardButton("📨 КП", callback_data=f"crm:set:{cid}:kp_sent"),
@@ -419,6 +509,17 @@ def render_companies(city_idx, page):
     return text, m
 
 
+def candidate_lines(client):
+    out = ""
+    if client.get("priority"):
+        out += f"🏷 Приоритет {client['priority']} · {esc(client.get('grp') or '')}\n"
+    if (client.get("reason") or "").strip():
+        out += f"📄 {esc(client['reason'].strip())}\n"
+    if (client.get("address") or "").strip():
+        out += f"📍 {esc(client['address'].strip())}\n"
+    return out
+
+
 def render_company_card(city_idx, page, cid):
     client = get_client(cid)
     back = types.InlineKeyboardMarkup(row_width=2)
@@ -430,7 +531,9 @@ def render_company_card(city_idx, page, cid):
     mark = RELEVANCE_LABEL.get(client["relevance"], "")
     text = (
         f"{mark} <b>{esc(client['name'])}</b>\n\n"
-        f"🏙 {esc(client['city'] or '—')}\n📞 {esc(client['phone'] or '—')}\n"
+        f"🏙 {esc(client['city'] or '—')}\n"
+        + candidate_lines(client)
+        + f"📞 {esc(client['phone'] or '—')}\n"
         f"✉️ {esc(client['email'] or '—')}\n\n"
         f"📊 Статус: {status}\n"
         + (f"📝 Заметка: {esc(client.get('note') or '')}\n" if (client.get('note') or '').strip() else "")
@@ -450,6 +553,8 @@ def render_company_card(city_idx, page, cid):
         types.InlineKeyboardButton("⏭ Пропустить", callback_data=f"cs:{p}:skipped"),
     )
     back.add(types.InlineKeyboardButton("🚫 Нецелевая", callback_data=f"cs:{p}:not_target"))
+    if (client.get("map_url") or "").strip():
+        back.add(types.InlineKeyboardButton("🗺 Открыть в 2ГИС", url=client["map_url"].strip()))
     back.add(types.InlineKeyboardButton("↩️ К списку", callback_data=f"page:{city_idx}:{page}"))
     back.add(types.InlineKeyboardButton("🏠 В меню", callback_data="menu:start"))
     return text, back
@@ -457,7 +562,7 @@ def render_company_card(city_idx, page, cid):
 
 def render_client_card(client):
     if not client:
-        skipped = count_status("skipped")
+        skipped = count_queue("skipped")
         m = types.InlineKeyboardMarkup()
         if skipped > 0:
             m.add(types.InlineKeyboardButton(f"⏭ К пропущенным ({skipped})", callback_data="crm:skipped"))
@@ -465,21 +570,22 @@ def render_client_card(client):
         return "✅ <b>Очередь пуста!</b>", m
     mark = RELEVANCE_LABEL.get(client["relevance"], "")
     status = STATUS_LABELS.get(client["status"], client["status"])
-    queue = count_status("not_called")
+    queue = count_queue("not_called")
     text = (
         f"{mark} <b>{esc(client['name'])}</b>\n\n🏙 {esc(client['city'] or '—')}\n"
-        f"📞 {esc(client['phone'] or '—')}\n✉️ {esc(client['email'] or '—')}\n"
+        + candidate_lines(client)
+        + f"📞 {esc(client['phone'] or '—')}\n✉️ {esc(client['email'] or '—')}\n"
         f"📊 Статус: {status}\n"
         + (f"📝 Заметка: {esc(client.get('note') or '')}\n" if (client.get('note') or '').strip() else "")
         + f"📋 Осталось: <b>{queue}</b>\n\nВыбери действие:"
     )
-    return text, client_card_markup(client["id"])
+    return text, client_card_markup(client["id"], client.get("map_url") or "")
 
 
 def render_skipped_card(client):
     if not client:
         return "✅ Пропущенных нет!", crm_menu()
-    skipped = count_status("skipped")
+    skipped = count_queue("skipped")
     text = (
         f"⏭ <b>{esc(client['name'])}</b>\n\n🏙 {esc(client['city'] or '—')}\n"
         f"📞 {esc(client['phone'] or '—')}\n✉️ {esc(client['email'] or '—')}\n"
@@ -491,7 +597,9 @@ def render_skipped_card(client):
 
 def show_crm_menu(call):
     total, stats = get_stats()
-    text = "📋 <b>CRM — учёт клиентов</b>\n\n" + f"Всего: <b>{total}</b>\n\n"
+    text = ("📋 <b>CRM — учёт клиентов</b>\n\n"
+            f"Всего в базе: <b>{total}</b>\n"
+            f"🎯 В очереди обзвона (кандидаты ТБСУ): <b>{count_queue('not_called')}</b>\n\n")
     for key, label in STATUS_LABELS.items():
         text += f"{label}: <b>{stats.get(key, 0)}</b>\n"
     safe_edit(call, text, crm_menu())
